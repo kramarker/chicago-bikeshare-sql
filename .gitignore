@@ -1,0 +1,5 @@
+# Raw source data is downloaded on demand and must not be committed (license: no redistribution as a dataset).
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
