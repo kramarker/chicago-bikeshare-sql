@@ -1,0 +1,2 @@
+# Only pytest is needed; the pipeline itself uses the Python standard library (sqlite3, csv, zipfile).
+pytest==9.2.0
