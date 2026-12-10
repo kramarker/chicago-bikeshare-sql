@@ -143,3 +143,76 @@ def load_trip_file(conn: sqlite3.Connection, zip_path: Path) -> LoadResult:
                 SELECT end_station_id FROM staging WHERE end_station_id IS NOT NULL)
             WHERE true
             ON CONFLICT (station_id) DO NOTHING""")
+        conn.execute("""
+            INSERT INTO station_names (station_id, name, source_file, n_trips)
+            SELECT station_id, name, ?, COUNT(*) FROM (
+                SELECT start_station_id AS station_id, start_station_name AS name FROM staging
+                UNION ALL
+                SELECT end_station_id, end_station_name FROM staging)
+            WHERE station_id IS NOT NULL AND name IS NOT NULL
+            GROUP BY station_id, name""", (name,))
+
+        cur = conn.execute("""
+            INSERT INTO trips (ride_id, rideable_type, member_casual, started_at, ended_at, duration_s, trip_date,
+                               start_hour, start_station_id, end_station_id, start_lat, start_lng, end_lat,
+                               end_lng, source_file)
+            SELECT ride_id, rideable_type, member_casual, started_at, ended_at, duration_s, trip_date,
+                   start_hour, start_station_id, end_station_id, start_lat, start_lng, end_lat, end_lng, ?
+            FROM staging""", (name,))
+        res.rows_loaded = cur.rowcount
+        res.rows_rejected = conn.execute("SELECT COUNT(*) FROM rejected_rows WHERE source_file = ?",
+                                         (name,)).fetchone()[0]
+        conn.execute("UPDATE ingest_log SET rows_read = ?, rows_loaded = ?, rows_rejected = ? WHERE source_file = ?",
+                     (res.rows_read, res.rows_loaded, res.rows_rejected, name))
+        conn.execute("DROP TABLE temp.staging")
+    return res
+
+
+def refresh_stations(conn: sqlite3.Connection) -> None:
+    """Recompute each station's canonical name (most trips; ties -> alphabetical), spelling count and location."""
+    with conn:
+        conn.execute("""
+            WITH totals AS (
+                SELECT station_id, name, SUM(n_trips) AS n FROM station_names GROUP BY station_id, name
+            ), ranked AS (
+                SELECT station_id, name,
+                       ROW_NUMBER() OVER (PARTITION BY station_id ORDER BY n DESC, name) AS rk,
+                       COUNT(*)     OVER (PARTITION BY station_id)                       AS variants
+                FROM totals
+            )
+            UPDATE stations
+            SET name = r.name, name_variants = r.variants
+            FROM ranked r
+            WHERE r.station_id = stations.station_id AND r.rk = 1""")
+        # Location: mean start coordinate of classic-bike trips (docked, so the coordinates are precise).
+        conn.execute("""
+            UPDATE stations
+            SET lat = c.lat, lng = c.lng
+            FROM (SELECT start_station_id AS station_id, AVG(start_lat) AS lat, AVG(start_lng) AS lng
+                  FROM trips WHERE rideable_type = 'classic_bike' AND start_station_id IS NOT NULL
+                  GROUP BY start_station_id) c
+            WHERE c.station_id = stations.station_id""")
+
+
+def load_weather(conn: sqlite3.Connection, csv_path: Path, start: str = "2000-01-01") -> int:
+    """GHCN-Daily 'access' CSV: PRCP in tenths of mm, TMAX/TMIN in tenths of degrees C, SNOW in mm."""
+    def tenths(v: str) -> float | None:
+        v = (v or "").strip()
+        return int(v) / 10.0 if v else None
+
+    def whole(v: str) -> float | None:
+        v = (v or "").strip()
+        return float(v) if v else None
+
+    rows = []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if r["DATE"] >= start:
+                rows.append((r["DATE"], tenths(r.get("TMAX")), tenths(r.get("TMIN")),
+                             tenths(r.get("PRCP")), whole(r.get("SNOW"))))
+    with conn:
+        conn.executemany("""
+            INSERT INTO weather_daily (date, tmax_c, tmin_c, precip_mm, snow_mm) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (date) DO UPDATE SET tmax_c = excluded.tmax_c, tmin_c = excluded.tmin_c,
+                                             precip_mm = excluded.precip_mm, snow_mm = excluded.snow_mm""", rows)
+    return len(rows)
