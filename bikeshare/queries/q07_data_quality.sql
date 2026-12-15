@@ -10,3 +10,15 @@ UNION ALL
 SELECT 'loaded trips missing start station',
        COUNT(*),
        ROUND(100.0 * COUNT(*) / (SELECT SUM(rows_read) FROM ingest_log), 2)
+FROM trips WHERE start_station_id IS NULL
+UNION ALL
+SELECT 'loaded trips missing end station',
+       COUNT(*),
+       ROUND(100.0 * COUNT(*) / (SELECT SUM(rows_read) FROM ingest_log), 2)
+FROM trips WHERE end_station_id IS NULL
+UNION ALL
+SELECT 'station ids with more than one spelling',
+       COUNT(*),
+       NULL
+FROM stations WHERE name_variants > 1
+ORDER BY rows DESC;
