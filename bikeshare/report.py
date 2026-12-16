@@ -28,7 +28,6 @@ def header_field(sql: str, field: str) -> str:
 
 
 def run_query(conn: sqlite3.Connection, sql: str) -> tuple[list[str], list[tuple]]:
-    # TODO: verify edge cases
     cur = conn.execute(sql)
     return [d[0] for d in cur.description], cur.fetchall()
 
@@ -64,3 +63,69 @@ EXPERIMENTS = [
     ("trips leaving one station in one week", "idx_trips_start_station",
      "CREATE INDEX idx_trips_start_station ON trips(start_station_id, trip_date)",
      """SELECT COUNT(*), AVG(duration_s) FROM trips
+        WHERE start_station_id = '{station}' AND trip_date BETWEEN '2024-07-08' AND '2024-07-14'"""),
+    ("rides per day for one week", "idx_trips_date",
+     "CREATE INDEX idx_trips_date ON trips(trip_date)",
+     """SELECT trip_date, COUNT(*) FROM trips
+        WHERE trip_date BETWEEN '2024-07-08' AND '2024-07-14' GROUP BY trip_date"""),
+]
+
+
+def _time(conn: sqlite3.Connection, sql: str, repeats: int = 5) -> float:
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        conn.execute(sql).fetchall()
+        times.append(time.perf_counter() - t0)
+    return statistics.median(times) * 1000
+
+
+def plan(conn: sqlite3.Connection, sql: str) -> str:
+    return "; ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql))
+
+
+def index_experiment(conn: sqlite3.Connection) -> list[dict]:
+    """Time each query with its index dropped and then recreated. Restores every index it touches."""
+    # Resolve the busiest station once, so a full-table GROUP BY doesn't dominate both timings.
+    station = conn.execute("SELECT start_station_id FROM trips WHERE start_station_id IS NOT NULL "
+                           "GROUP BY start_station_id ORDER BY COUNT(*) DESC LIMIT 1").fetchone()[0]
+    results = []
+    for label, index, create_sql, sql_template in EXPERIMENTS:
+        sql = sql_template.format(station=station.replace("'", "''"))
+        conn.execute(f"DROP INDEX IF EXISTS {index}")
+        # Other indexes could also serve the query; drop them too during the "without" run.
+        others = [r for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='index' "
+                                          "AND tbl_name='trips' AND sql IS NOT NULL")]
+        for name, _ in others:
+            conn.execute(f"DROP INDEX {name}")
+        conn.execute("ANALYZE")
+        without_plan, without_ms = plan(conn, sql), _time(conn, sql, repeats=3)
+        for _, ddl in others:
+            conn.execute(ddl)
+        conn.execute(create_sql)
+        conn.execute("ANALYZE")
+        with_plan, with_ms = plan(conn, sql), _time(conn, sql)
+        results.append(dict(query=label, index=index, without_ms=without_ms, with_ms=with_ms,
+                            without_plan=without_plan, with_plan=with_plan))
+    conn.commit()
+    return results
+
+
+def experiment_markdown(results: list[dict]) -> str:
+    rows = [(r["query"], r["index"], f"{r['without_ms']:,.1f}", f"{r['with_ms']:,.2f}",
+             f"{r['without_ms'] / r['with_ms']:,.0f}x") for r in results]
+    md = to_markdown(["query", "index", "no index (ms)", "with index (ms)", "speed-up"], rows)
+    plans = "\n".join(f"- **{r['query']}**\n  - without: `{r['without_plan']}`\n  - with: `{r['with_plan']}`"
+                      for r in results)
+    return md + "\n\nQuery plans (`EXPLAIN QUERY PLAN`):\n\n" + plans
+
+
+def build_report(conn: sqlite3.Connection, include_experiment: bool = True) -> str:
+    parts = ["# Results", "", dataset_summary(conn), ""]
+    for name, sql in query_files():
+        cols, rows = run_query(conn, sql)
+        parts += [f"## {header_field(sql, 'title')}", "", f"*{header_field(sql, 'question')}*", "",
+                  f"Query: [`bikeshare/queries/{name}`](../bikeshare/queries/{name})", "", to_markdown(cols, rows), ""]
+    if include_experiment:
+        parts += ["## Index experiment", "", experiment_markdown(index_experiment(conn)), ""]
+    return "\n".join(parts)
