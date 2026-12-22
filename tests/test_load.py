@@ -27,7 +27,6 @@ def test_rejected_rows_keep_their_csv_line_number(conn, tmp_path):
 
 
 def test_reloading_the_same_file_is_a_no_op(conn, tmp_path):
-    # TODO: verify edge cases
     path = write_zip(tmp_path / "f.zip", [trip(), trip()])
     load.load_trip_file(conn, path)
     again = load.load_trip_file(conn, path)
@@ -40,3 +39,44 @@ def test_changed_file_replaces_its_previous_rows(conn, tmp_path):
     r = load.load_trip_file(conn, write_zip(path, [trip()]))         # same name, new content
     assert not r.skipped and r.rows_loaded == 1
     assert counts(conn, "SELECT COUNT(*) FROM trips") == 1
+    assert counts(conn, "SELECT COUNT(*) FROM ingest_log") == 1
+
+
+def test_ride_id_already_loaded_from_another_file_is_rejected(conn, tmp_path):
+    first = trip()
+    load.load_trip_file(conn, write_zip(tmp_path / "a.zip", [first]))
+    r = load.load_trip_file(conn, write_zip(tmp_path / "b.zip", [dict(first), trip()]))
+    assert r.rows_loaded == 1 and r.rows_rejected == 1
+    assert counts(conn, "SELECT reason FROM rejected_rows WHERE source_file = 'b.zip'") == "duplicate_ride_id"
+
+
+def test_bad_header_raises_and_leaves_database_unchanged(conn, tmp_path):
+    bad = write_zip(tmp_path / "bad.zip", [{"a": 1}], header=["a"])
+    with pytest.raises(ValueError, match="unexpected header"):
+        load.load_trip_file(conn, bad)
+    assert counts(conn, "SELECT COUNT(*) FROM ingest_log") == 0      # the transaction rolled back
+
+
+def test_station_gets_most_frequent_spelling(conn, tmp_path):
+    rows = [trip(start_station_id="S9", start_station_name="Lake Shore Dr & North Blvd") for _ in range(3)]
+    rows.append(trip(start_station_id="S9", start_station_name="Lake Shore Dr & North Blvd (Temp)"))
+    load.load_trip_file(conn, write_zip(tmp_path / "f.zip", rows))
+    load.refresh_stations(conn)
+    name, variants, lat = conn.execute("SELECT name, name_variants, lat FROM stations WHERE station_id = 'S9'").fetchone()
+    assert (name, variants) == ("Lake Shore Dr & North Blvd", 2)
+    assert lat == pytest.approx(41.90)
+
+
+def test_schema_check_constraint_rejects_impossible_duration(conn, tmp_path):
+    load.load_trip_file(conn, write_zip(tmp_path / "f.zip", [trip()]))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE trips SET duration_s = 5")
+
+
+def test_weather_units_are_converted(conn, tmp_path):
+    csv_path = write_weather(tmp_path / "w.csv", [("2024-07-02", "23", "0", "294", "194"),
+                                                  ("2024-07-03", "", "", "311", "228")])
+    assert load.load_weather(conn, csv_path) == 2
+    row = conn.execute("SELECT tmax_c, tmin_c, precip_mm, snow_mm FROM weather_daily WHERE date = '2024-07-02'").fetchone()
+    assert row == (29.4, 19.4, 2.3, 0.0)
+    assert counts(conn, "SELECT precip_mm IS NULL FROM weather_daily WHERE date = '2024-07-03'") == 1
