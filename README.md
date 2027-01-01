@@ -95,3 +95,5 @@ Files are downloaded into `data/raw/` (git-ignored). The full 11-month database 
 Developed in December 2026 with AI assistance (Claude Code). I manually reviewed, tested and verified the pipeline, queries and results.
 
 *Note: Commit dates reflect an approximate development timeline reconstructed after migrating from a previous account.*
+
+*Note: Commit dates reflect an approximate development timeline reconstructed after migrating from a previous account.*
